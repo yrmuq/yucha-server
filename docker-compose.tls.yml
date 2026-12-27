@@ -1,0 +1,10 @@
+services:
+  yucha-server:
+    command: ["--rooms-db-file", "/data/rooms.sqlite", "--tls", "/tls", "--require-tls"]
+    volumes:
+      - type: bind
+        source: ./tls
+        target: /tls
+        read_only: true
+        bind:
+          create_host_path: false
