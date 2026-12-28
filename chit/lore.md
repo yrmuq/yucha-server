@@ -1,3 +1,7 @@
+## Required Behavior
+
+- Send attention alerts only between consenting clients in the same room and throttle both ends so a group cannot repeatedly interrupt one viewer.
+
 ## External Compatibility Constraints
 
 - Syncplay negotiates STARTTLS on the same connection before Hello and expects the strings `true` and `false` in the reply.

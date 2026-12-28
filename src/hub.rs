@@ -48,7 +48,7 @@ fn features(value: &Value, version: &str) -> Value {
     );
     let mut features = json!({
         "readiness":v>=(1,3,0),"managedRooms":v>=(1,3,0),"sharedPlaylists":v>=(1,4,0),
-        "chat":v>=(1,5,0),"featureList":false,"persistentRooms":false,
+        "yuchaNudge":false,"chat":v>=(1,5,0),"featureList":false,"persistentRooms":false,
         "setOthersReadiness":v>=(1,7,2),"uiMode":"Unknown"
     });
     if let Some(fields) = features.as_object_mut() {
@@ -117,6 +117,8 @@ pub struct Peer {
     last_state: Instant,
     messages: Bucket,
     chats: Bucket,
+    nudges: Bucket,
+    alerts: Bucket,
     changes: Bucket,
 }
 
@@ -177,7 +179,7 @@ impl Hub {
 
     fn server_features(&self) -> Value {
         let o = &self.config.opts;
-        json!({"isolateRooms":o.isolate_rooms,"readiness":!o.disable_ready,"chat":!o.disable_chat,
+        json!({"yuchaNudge":true,"isolateRooms":o.isolate_rooms,"readiness":!o.disable_ready,"chat":!o.disable_chat,
             "managedRooms":true,"persistentRooms":o.rooms_db_file.is_some(),"sharedPlaylists":true,
             "maxChatMessageLength":o.max_chat_message_length,"maxUsernameLength":o.max_username_length,
             "maxRoomNameLength":35,"maxFilenameLength":250,"setOthersReadiness":!o.disable_ready})
@@ -266,6 +268,8 @@ impl Hub {
             last_state: Instant::now(),
             messages: Bucket::new(64, 12.0),
             chats: Bucket::new(10, 2.0),
+            nudges: Bucket::new(1, 0.2),
+            alerts: Bucket::new(1, 0.2),
             changes: Bucket::new(20, 4.0),
         };
         peer.reply(
@@ -424,6 +428,25 @@ impl Hub {
             }
         }
         Ok(())
+    }
+
+    fn nudge(&mut self, id: u64, target: &str) {
+        let sender = &self.clients[&id];
+        if sender.features["yuchaNudge"] != true || sender.username == target {
+            return;
+        }
+        let Some((&dest, _)) = self.clients.iter().find(|(_, p)| {
+            p.room == sender.room && p.username == target && p.features["yuchaNudge"] == true
+        }) else {
+            return;
+        };
+        let from = sender.username.clone();
+        if self.clients.get_mut(&id).unwrap().nudges.take(1) {
+            let recipient = self.clients.get_mut(&dest).unwrap();
+            if recipient.alerts.take(1) {
+                recipient.reply(json!({"YuchaNudge": from}));
+            }
+        }
     }
 
     fn chat(&self, id: u64, text: &str, skip_new: bool) {
@@ -618,6 +641,11 @@ impl Hub {
             }
             match k.as_str() {
                 "List" => self.list(id),
+                "YuchaNudge" => {
+                    if let Some(target) = v.as_str() {
+                        self.nudge(id, target);
+                    }
+                }
                 "Chat" => {
                     if peer.chats.take(1) {
                         self.chat(id, v.as_str().ok_or("YS032 Invalid chat message")?, false);

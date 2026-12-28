@@ -60,10 +60,10 @@ class Client:
                     return msg
         raise AssertionError((command, key))
 
-    def hello(self, user="Mira", room="Movie", password=PASSWORD, version="1.7.6"):
+    def hello(self, user="Mira", room="Movie", password=PASSWORD, version="1.7.6", nudge=False):
         self.send(Hello={"version": "1.2.255", "realversion": version, "username": user,
                          "room": {"name": room}, "password": hashlib.md5(password.encode()).hexdigest(),
-                         "features": {"uiMode": "GUI", "chat": True}})
+                         "features": {"uiMode": "GUI", "chat": True, "yuchaNudge": nudge}})
 
     def state(self, position, paused, seek=True, ack=0):
         self.send(State={"playstate": {"position": position, "paused": paused, "doSeek": seek},
@@ -80,6 +80,29 @@ class Compatibility(unittest.TestCase):
         client = Client(port)
         self.addCleanup(client.close)
         return client
+
+    def test_nudge_is_private_negotiated_and_rate_limited(self):
+        with server() as port:
+            a, b, bystander, outside, legacy = [self.peer(port) for _ in range(5)]
+            for peer, name in zip((a, b, bystander, outside, legacy), "ABCDE"):
+                peer.hello(name, room="Other" if peer is outside else "Movie", nudge=peer is not legacy)
+                self.assertTrue(peer.wait("Hello")["features"]["yuchaNudge"])
+            for name in "ADEBB":
+                a.send(YuchaNudge=name)
+            self.assertEqual(b.wait("YuchaNudge"), "A")
+            # A List reply serves as a barrier after processing the entire burst.
+            a.send(List=None)
+            a.wait("List")
+            bystander.send(YuchaNudge="B")
+            bystander.send(List=None)
+            bystander.wait("List")
+            for peer in (a, b, bystander, outside, legacy):
+                peer.send(List=None)
+                while True:
+                    message = json.loads(peer.stream.readline())
+                    self.assertNotIn("YuchaNudge", message)
+                    if "List" in message:
+                        break
 
     def test_wrong_channel_secrets(self):
         version = subprocess.check_output([BINARY, "--version"], text=True)

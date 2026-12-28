@@ -3,7 +3,7 @@
 - `src/main.rs` accepts Tokio TCP connections, negotiates TLS with rustls, frames commands and schedules storage jobs.
 - `src/config.rs` parses CLI options and implements Syncplay-compatible password and managed room verification.
 - `src/limits.rs` tracks connection and authentication limits by network and provides token buckets.
-- `src/hub.rs` owns room membership, messaging, readiness, controller permissions and shared playlists.
+- `src/hub.rs` owns room membership, messaging, rate-limited private nudges, readiness, controller permissions and shared playlists.
 - `src/playback.rs` maintains playback clocks, latency measurements and message acknowledgements.
 - `src/storage.rs` loads permanent rooms and persists room and client version snapshots with SQLite.
 - `tests/protocol.py` exercises real TCP sessions, TLS and restart behavior. `tests/official.py` runs the upstream Twisted protocol with simulated player callbacks.
