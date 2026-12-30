@@ -15,11 +15,10 @@ inputs:
   - tests/protocol.py
   - docker-compose.yml
   - docker-compose.tls.yml
-  - .env.example
 commands:
   check: |
-    docker compose --env-file .env.example config --quiet
-    docker compose --env-file .env.example -f docker-compose.yml -f docker-compose.tls.yml config --quiet
+    YUCHA_PASSWORD=placeholder YUCHA_SALT=placeholder docker compose config --quiet
+    YUCHA_PASSWORD=placeholder YUCHA_SALT=placeholder docker compose -f docker-compose.yml -f docker-compose.tls.yml config --quiet
   test: bash tests/image.sh "$IMAGE"
 docker:
   refresh_input: packaging/ubuntu.txt
