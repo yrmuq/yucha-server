@@ -12,17 +12,17 @@ use socket2::{Domain, Socket, Type};
 use std::{
     error::Error,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant, SystemTime},
 };
 use storage::{Rooms, Storage};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     signal::unix::{SignalKind, signal},
-    sync::mpsc,
+    sync::{Notify, mpsc, watch},
     time::{MissedTickBehavior, interval, sleep, timeout},
 };
 use tokio_rustls::{
@@ -37,6 +37,24 @@ type Shared = Arc<Mutex<Hub>>;
 type Tls = Arc<Mutex<Option<TlsAcceptor>>>;
 type ServerResult<T> = Result<T, Box<dyn Error>>;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn log_security(code: &str, ip: IpAddr) {
+    if matches!(
+        code.get(..5),
+        Some("YS010" | "YS014" | "YS023" | "YS024" | "YS031" | "YS038")
+    ) {
+        eprintln!("{code} ({ip})");
+    }
+}
+
+fn cert_modified(path: &Path) -> [Option<SystemTime>; 3] {
+    ["cert.pem", "privkey.pem", "chain.pem"]
+        .map(|p| path.join(p).metadata().and_then(|m| m.modified()).ok())
+}
 
 fn tls_acceptor(path: &Path) -> ServerResult<TlsAcceptor> {
     let mut certs =
@@ -55,15 +73,14 @@ fn tls_acceptor(path: &Path) -> ServerResult<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(options)))
 }
 
-async fn reload_tls(path: PathBuf, tls: Tls) {
-    let mut last = None;
+async fn reload_tls(path: PathBuf, tls: Tls, initial: [Option<SystemTime>; 3]) {
+    let mut last = initial;
     loop {
         sleep(Duration::from_secs(30)).await;
         let path = path.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let modified = ["cert.pem", "privkey.pem", "chain.pem"]
-                .map(|p| path.join(p).metadata().and_then(|m| m.modified()).ok());
-            if Some(modified) == last {
+            let modified = cert_modified(&path);
+            if modified == last {
                 return Ok(None);
             }
             tls_acceptor(&path)
@@ -73,8 +90,8 @@ async fn reload_tls(path: PathBuf, tls: Tls) {
         .await;
         match result {
             Ok(Ok(Some((new, modified)))) => {
-                *tls.lock().unwrap() = Some(new);
-                last = Some(modified);
+                *lock(&tls) = Some(new);
+                last = modified;
             }
             Ok(Ok(None)) => {}
             _ => eprintln!("YS007 TLS reload failed. Keeping previous certificate."),
@@ -96,7 +113,6 @@ fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
 
 trait Duplex: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Duplex for T {}
-type Stream = BufReader<Box<dyn Duplex>>;
 
 async fn frame(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
@@ -137,22 +153,32 @@ async fn frame(
     }
 }
 
-async fn send(stream: &mut Stream, packet: &Packet) -> hub::Result {
+async fn send(stream: &mut (impl AsyncWrite + Unpin), packet: &Packet) -> hub::Result {
     timeout(WRITE_TIMEOUT, stream.write_all(packet))
         .await
         .map_err(|_| "YS012 Send timeout")?
         .map_err(|_| "YS013 Send failed")
 }
 
-async fn reject(stream: &mut Stream, reason: &str) {
+async fn reject(stream: &mut (impl AsyncWrite + Unpin), reason: &str) {
     let _ = send(stream, &encode(&json!({"Error":{"message":reason}}))).await;
+}
+
+fn should_reply_error(code: &str) -> bool {
+    !matches!(
+        code,
+        "YS008 Cannot read client data"
+            | "YS009 Client disconnected"
+            | "YS034 Client ended session"
+    )
 }
 
 async fn handshake(
     socket: TcpStream,
+    ip: IpAddr,
     tls: Option<TlsAcceptor>,
     required: bool,
-) -> Option<(Stream, Value)> {
+) -> Option<(Box<dyn Duplex>, Vec<u8>, Value)> {
     let mut reader = BufReader::new(Box::new(socket) as Box<dyn Duplex>);
     let mut encrypted = false;
     let mut budget = limits::Bucket::new(40, 4.0);
@@ -160,7 +186,10 @@ async fn handshake(
         let message = match frame(&mut reader, &mut budget).await {
             Ok(value) => value,
             Err(e) => {
-                reject(&mut reader, e).await;
+                log_security(e, ip);
+                if should_reply_error(e) {
+                    reject(&mut reader, e).await;
+                }
                 return None;
             }
         };
@@ -178,10 +207,12 @@ async fn handshake(
                 encrypted = true;
             }
         } else if required && !encrypted {
+            log_security("YS014 TLS required", ip);
             reject(&mut reader, "YS014 TLS required").await;
             return None;
         } else if let Some(hello) = message.get("Hello").filter(|h| h.is_object()) {
-            return Some((reader, hello.clone()));
+            let leftover = reader.buffer().to_vec();
+            return Some((reader.into_inner(), leftover, hello.clone()));
         } else {
             reject(&mut reader, "YS015 Expected Hello").await;
             return None;
@@ -194,11 +225,12 @@ struct Session {
     hub: Shared,
     ip: IpAddr,
     id: Option<u64>,
+    _done: mpsc::Sender<()>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let mut hub = self.hub.lock().unwrap();
+        let mut hub = lock(&self.hub);
         if let Some(id) = self.id {
             hub.disconnect(id);
         }
@@ -212,22 +244,23 @@ async fn session(
     addr: IpAddr,
     tls: Option<TlsAcceptor>,
     required: bool,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = socket.set_nodelay(true);
-    let Ok(Some((mut stream, hello))) =
-        timeout(Duration::from_secs(10), handshake(socket, tls, required)).await
-    else {
+    let ready = tokio::select! {
+        res = timeout(Duration::from_secs(10), handshake(socket, session.ip, tls, required)) => res,
+        _ = shutdown.changed() => return,
+    };
+    let Ok(Some((mut stream, leftover, hello))) = ready else {
         return;
     };
     let (tx, mut rx) = mpsc::channel(48);
-    let result = session
-        .hub
-        .lock()
-        .unwrap()
-        .login(&hello, session.ip, addr, tx);
+    let wake = Arc::new(Notify::new());
+    let result = lock(&session.hub).login(&hello, session.ip, addr, tx, wake.clone());
     let id = match result {
         Ok(id) => id,
         Err(e) => {
+            log_security(e, session.ip);
             reject(&mut stream, e).await;
             return;
         }
@@ -235,7 +268,7 @@ async fn session(
     session.id = Some(id);
     let (input, mut output) = tokio::io::split(stream);
     // Keep partial lines alive while broadcasts are written independently.
-    let mut reader = BufReader::new(input);
+    let mut reader = BufReader::new(io::Cursor::new(leftover).chain(input));
     let mut budget = limits::Bucket::new(96, 24.0);
     let read = async {
         loop {
@@ -243,7 +276,7 @@ async fn session(
                 Ok(message) => message,
                 Err(e) => break e,
             };
-            if let Err(e) = session.hub.lock().unwrap().handle(id, message) {
+            if let Err(e) = lock(&session.hub).handle(id, message) {
                 break e;
             }
         }
@@ -260,23 +293,37 @@ async fn session(
     };
     let liveness = async {
         loop {
-            sleep(Duration::from_secs(1)).await;
-            if !session.hub.lock().unwrap().alive(id) {
+            tokio::select! {
+                _ = sleep(Duration::from_secs(1)) => {},
+                _ = wake.notified() => {},
+            }
+            if !lock(&session.hub).alive(id) {
                 break;
             }
         }
     };
     tokio::select! {
-        e=read=>{
-            let packet=encode(&json!({"Error":{"message":e}}));
-            let _=timeout(WRITE_TIMEOUT,output.write_all(&packet)).await;
+        e = read => {
+            log_security(e, session.ip);
+            if should_reply_error(e) {
+                let packet = encode(&json!({"Error":{"message":e}}));
+                let _ = timeout(WRITE_TIMEOUT, output.write_all(&packet)).await;
+            }
         },
-        _=write=>{},
-        _=liveness=>{}
+        _ = write => {},
+        _ = liveness => {},
+        _ = shutdown.changed() => {},
     }
 }
 
-async fn accept(listener: TcpListener, hub: Shared, tls: Tls, required: bool) {
+async fn accept(
+    listener: TcpListener,
+    hub: Shared,
+    tls: Tls,
+    required: bool,
+    shutdown: watch::Receiver<bool>,
+    done: mpsc::Sender<()>,
+) {
     loop {
         let Ok((socket, addr)) = listener.accept().await else {
             eprintln!("YS016 Accept failed");
@@ -284,24 +331,32 @@ async fn accept(listener: TcpListener, hub: Shared, tls: Tls, required: bool) {
             continue;
         };
         let ip = limits::network(addr.ip());
-        if !hub.lock().unwrap().gate.open(ip) {
+        if !lock(&hub).gate.open(ip) {
             continue;
         }
         let lease = Session {
             hub: hub.clone(),
             ip,
             id: None,
+            _done: done.clone(),
         };
-        let acceptor = tls.lock().unwrap().clone();
-        tokio::spawn(session(lease, socket, addr.ip(), acceptor, required));
+        let acceptor = lock(&tls).clone();
+        tokio::spawn(session(
+            lease,
+            socket,
+            addr.ip(),
+            acceptor,
+            required,
+            shutdown.clone(),
+        ));
     }
 }
 
 async fn flush(db: Arc<Mutex<Storage>>, hub: Shared, all: bool) -> bool {
-    let (data, users) = hub.lock().unwrap().snapshot(all);
+    let (data, users) = lock(&hub).snapshot(all);
     tokio::task::spawn_blocking(move || {
-        let result = db.lock().unwrap().save(&data, &users);
-        hub.lock().unwrap().saved(&data, result.is_ok());
+        let result = lock(&db).save(&data, &users);
+        lock(&hub).saved(&data, result.is_ok());
         if let Err(e) = result {
             eprintln!("YS017 Database write failed ({e})");
             return false;
@@ -312,9 +367,14 @@ async fn flush(db: Arc<Mutex<Storage>>, hub: Shared, all: bool) -> bool {
     .unwrap_or(false)
 }
 
+fn family_unavailable(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::AddrNotAvailable || matches!(err.raw_os_error(), Some(93 | 97))
+}
+
 async fn run() -> ServerResult<()> {
     let config = Config::load(Options::parse())?;
     let o = &config.opts;
+    let initial_tls = o.tls.as_deref().map(cert_modified);
     let tls = Arc::new(Mutex::new(
         o.tls
             .as_deref()
@@ -322,9 +382,13 @@ async fn run() -> ServerResult<()> {
             .transpose()
             .map_err(|_| "YS006 Cannot load TLS certificate or key")?,
     ));
-    if let Some(path) = o.tls.clone() {
-        tokio::spawn(reload_tls(path, tls.clone()));
+    if let (Some(path), Some(initial)) = (o.tls.clone(), initial_tls) {
+        tokio::spawn(reload_tls(path, tls.clone(), initial));
     }
+    let dual_default = !o.ipv4_only
+        && !o.ipv6_only
+        && o.interface_ipv4 == Ipv4Addr::UNSPECIFIED
+        && o.interface_ipv6 == Ipv6Addr::UNSPECIFIED;
     let mut listeners = Vec::new();
     for (on, addr) in [
         (!o.ipv4_only, IpAddr::V6(o.interface_ipv6)),
@@ -333,7 +397,10 @@ async fn run() -> ServerResult<()> {
         if on {
             match listen(SocketAddr::new(addr, o.port)) {
                 Ok(l) => listeners.push(l),
-                Err(e) => eprintln!("YS018 Cannot listen on {addr} ({e})"),
+                Err(e) if dual_default && family_unavailable(&e) => {
+                    eprintln!("YS018 Cannot listen on {addr} ({e})");
+                }
+                Err(e) => return Err(format!("YS018 Cannot listen on {addr} ({e})").into()),
             }
         }
     }
@@ -348,6 +415,8 @@ async fn run() -> ServerResult<()> {
     let hub = Arc::new(Mutex::new(Hub::new(config, rooms)));
     let mut stop = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (done_tx, mut done_rx) = mpsc::channel(1);
     let mut accepting = Vec::new();
     for listener in listeners {
         println!(
@@ -361,6 +430,8 @@ async fn run() -> ServerResult<()> {
             hub.clone(),
             tls.clone(),
             required,
+            shutdown_rx.clone(),
+            done_tx.clone(),
         )));
     }
     let mut timer = interval(Duration::from_secs(1));
@@ -369,14 +440,16 @@ async fn run() -> ServerResult<()> {
     let mut saving = None::<tokio::task::JoinHandle<bool>>;
     loop {
         tokio::select! {
-            _=interrupt.recv()=>break,
-            _=stop.recv()=>break,
-            _=timer.tick()=>{
-                hub.lock().unwrap().tick();
-                if saving.as_ref().is_none_or(|task|task.is_finished()) {
-                    let all=last_save.elapsed()>=Duration::from_secs(60);
-                    if all {last_save=Instant::now();}
-                    saving=Some(tokio::spawn(flush(database.clone(),hub.clone(),all)));
+            _ = interrupt.recv() => break,
+            _ = stop.recv() => break,
+            _ = timer.tick() => {
+                lock(&hub).tick();
+                if saving.as_ref().is_none_or(|task| task.is_finished()) {
+                    let all = last_save.elapsed() >= Duration::from_secs(60);
+                    if all {
+                        last_save = Instant::now();
+                    }
+                    saving = Some(tokio::spawn(flush(database.clone(), hub.clone(), all)));
                 }
             }
         }
@@ -384,6 +457,9 @@ async fn run() -> ServerResult<()> {
     for task in accepting {
         task.abort();
     }
+    let _ = shutdown_tx.send(true);
+    drop(done_tx);
+    let _ = timeout(Duration::from_secs(2), done_rx.recv()).await;
     if let Some(task) = saving {
         task.await?;
     }

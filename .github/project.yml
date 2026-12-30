@@ -23,6 +23,7 @@ commands:
   test: bash tests/image.sh "$IMAGE"
 docker:
   refresh_input: packaging/ubuntu.txt
+  channel_title: true
   license: GPL-3.0-only
   variants:
     default: Dockerfile

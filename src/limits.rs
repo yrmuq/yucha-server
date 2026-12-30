@@ -21,16 +21,27 @@ impl Bucket {
         }
     }
 
-    pub fn take(&mut self, cost: u32) -> bool {
-        let now = Instant::now();
-        self.available =
-            (self.available + (now - self.updated).as_secs_f64() * self.rate).min(self.capacity);
+    fn available_at(&self, now: Instant) -> f64 {
+        (self.available + now.saturating_duration_since(self.updated).as_secs_f64() * self.rate)
+            .min(self.capacity)
+    }
+
+    fn has_at(&self, cost: u32, now: Instant) -> bool {
+        self.available_at(now) >= f64::from(cost)
+    }
+
+    fn take_at(&mut self, cost: u32, now: Instant) -> bool {
+        self.available = self.available_at(now);
         self.updated = now;
-        if self.available < cost.into() {
+        if self.available < f64::from(cost) {
             return false;
         }
         self.available -= f64::from(cost);
         true
+    }
+
+    pub fn take(&mut self, cost: u32) -> bool {
+        self.take_at(cost, Instant::now())
     }
 }
 
@@ -86,26 +97,51 @@ impl Gate {
         if self.open >= self.max_open {
             return false;
         }
-        if self.clients.len() >= 4096 && !self.clients.contains_key(&ip) {
+        let now = Instant::now();
+        if let Some(client) = self.clients.get_mut(&ip) {
+            if client.open >= self.max_per_ip
+                || client.blocked_until > now
+                || !client.connections.has_at(1, now)
+                || !self.global.take_at(1, now)
+            {
+                return false;
+            }
+            client.connections.take_at(1, now);
+            client.open += 1;
+            self.open += 1;
+            return true;
+        }
+        if !self.global.has_at(1, now) {
             return false;
         }
-        let client = self.clients.entry(ip).or_insert_with(Network::new);
-        if client.open >= self.max_per_ip
-            || client.blocked_until > Instant::now()
-            || !client.connections.take(1)
-            || !self.global.take(1)
-        {
-            return false;
+        if self.clients.len() >= 4096 {
+            self.sweep();
+            if self.clients.len() >= 4096 {
+                let Some(&oldest) = self
+                    .clients
+                    .iter()
+                    .filter(|(_, c)| c.open == 0 && c.blocked_until <= now)
+                    .min_by_key(|(_, c)| (c.failures > 0, c.connections.updated))
+                    .map(|(k, _)| k)
+                else {
+                    return false;
+                };
+                self.clients.remove(&oldest);
+            }
         }
-        client.open += 1;
+        self.global.take_at(1, now);
+        let mut client = Network::new();
+        client.connections.take_at(1, now);
+        client.open = 1;
+        self.clients.insert(ip, client);
         self.open += 1;
         true
     }
 
     pub fn close(&mut self, ip: IpAddr) {
         if let Some(client) = self.clients.get_mut(&ip) {
-            client.open -= 1;
-            self.open -= 1;
+            client.open = client.open.saturating_sub(1);
+            self.open = self.open.saturating_sub(1);
         }
     }
 
@@ -188,5 +224,44 @@ mod tests {
         assert!(bucket.take(7));
         assert!(!bucket.take(2));
         assert!(bucket.take(1));
+    }
+
+    #[test]
+    fn global_exhaustion_does_not_fill_table_or_drain_peer() {
+        let mut gate = Gate::new(1024, 16);
+        let peer: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(gate.open(peer));
+        gate.close(peer);
+        gate.global = Bucket::new(0, 0.0);
+        let before = gate.clients[&peer].connections.available;
+        assert!(!gate.open(peer));
+        assert_eq!(gate.clients[&peer].connections.available, before);
+        for i in 1u32..=200 {
+            let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(!gate.open(ip));
+        }
+        assert_eq!(gate.clients.len(), 1);
+    }
+
+    #[test]
+    fn idle_table_evicts_oldest_and_keeps_blocked_entries() {
+        let mut gate = Gate::new(128, 16);
+        gate.global = Bucket::new(10_000, 10_000.0);
+        let blocked = IpAddr::from(std::net::Ipv4Addr::new(198, 51, 100, 1));
+        assert!(gate.open(blocked));
+        for _ in 0..5 {
+            gate.failure(blocked);
+        }
+        gate.close(blocked);
+        for i in 1u32..4096 {
+            let ip = IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+            assert!(gate.open(ip));
+            gate.close(ip);
+        }
+        assert_eq!(gate.clients.len(), 4096);
+        let newcomer = IpAddr::from(std::net::Ipv4Addr::new(203, 0, 113, 9));
+        assert!(gate.open(newcomer));
+        assert_eq!(gate.clients.len(), 4096);
+        assert!(!gate.may_login(blocked));
     }
 }

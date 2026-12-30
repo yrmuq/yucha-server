@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 pub const MAX_LINE: usize = 16_384;
 pub type Packet = Arc<[u8]>;
@@ -27,6 +27,10 @@ pub fn encode(message: &Value) -> Packet {
 
 fn limited(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+fn clean_text(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
 fn name(value: &Value, n: usize) -> Result<String> {
@@ -48,8 +52,8 @@ fn features(value: &Value, version: &str) -> Value {
     );
     let mut features = json!({
         "readiness":v>=(1,3,0),"managedRooms":v>=(1,3,0),"sharedPlaylists":v>=(1,4,0),
-        "yuchaNudge":false,"chat":v>=(1,5,0),"featureList":false,"persistentRooms":false,
-        "setOthersReadiness":v>=(1,7,2),"uiMode":"Unknown"
+        "yuchaNudge":false,"yuchaShare":false,"chat":v>=(1,5,0),"featureList":false,
+        "persistentRooms":false,"setOthersReadiness":v>=(1,7,2),"uiMode":"Unknown"
     });
     if let Some(fields) = features.as_object_mut() {
         for (k, v) in fields {
@@ -104,6 +108,7 @@ fn motd(template: &str, ip: IpAddr, user: &str, room: &str) -> String {
 
 pub struct Peer {
     tx: mpsc::Sender<Packet>,
+    wake: Arc<Notify>,
     failed: std::sync::atomic::AtomicBool,
     ip: IpAddr,
     username: String,
@@ -126,10 +131,17 @@ impl Peer {
     fn controls(&self) -> bool {
         self.controller || managed(&self.room).is_none()
     }
+    fn has_file(&self) -> bool {
+        self.file
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| !n.is_empty())
+    }
     fn send(&self, line: &Packet) {
         if line.len() > MAX_LINE + 2 || self.tx.try_send(line.clone()).is_err() {
             self.failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.wake.notify_one();
         }
     }
     fn reply(&self, v: Value) {
@@ -139,10 +151,13 @@ impl Peer {
         let mut info = json!({"room":{"name":self.room}});
         if !event.is_null() {
             info["event"] = event;
-        } else if self.file.get("name").is_some() {
+        } else if self.has_file() {
             info["file"] = self.file.clone();
         }
         json!({"Set":{"user":{(&self.username):info}}})
+    }
+    fn file_update(&self) -> Value {
+        json!({"Set":{"user":{(&self.username):{"room":{"name":self.room},"file":self.file}}}})
     }
     fn ready_event(&self, manual: bool, by: Option<&str>) -> Value {
         let mut ready =
@@ -199,25 +214,28 @@ impl Hub {
         }
     }
 
-    fn unique_name(&self, mut username: String) -> String {
+    fn unique_name(&self, mut username: String) -> Result<String> {
+        let max_len = self.config.opts.max_username_length as usize;
         let names = self
             .clients
             .values()
             .map(|p| p.username.to_lowercase())
             .collect::<HashSet<_>>();
-        let mut suffix = 1;
+        let mut suffix = 1usize;
         while names.contains(&username.to_lowercase()) {
-            if username.chars().count() < self.config.opts.max_username_length as usize {
+            if username.chars().count() < max_len {
                 username.push('_');
             } else {
                 let digits = suffix.to_string();
-                let remaining =
-                    (self.config.opts.max_username_length as usize).saturating_sub(digits.len());
+                if digits.len() > max_len {
+                    return Err("YS020 Invalid name");
+                }
+                let remaining = max_len - digits.len();
                 username = limited(&username, remaining) + &digits;
                 suffix += 1;
             }
         }
-        username
+        Ok(username)
     }
 
     fn ensure_space(&self, room: &str) -> Result {
@@ -236,6 +254,7 @@ impl Hub {
         ip: IpAddr,
         addr: IpAddr,
         tx: mpsc::Sender<Packet>,
+        wake: Arc<Notify>,
     ) -> Result<u64> {
         if !self.gate.may_login(ip) {
             return Err("YS023 Try again later");
@@ -247,7 +266,7 @@ impl Hub {
         let username = self.unique_name(name(
             &hello["username"],
             self.config.opts.max_username_length as usize,
-        )?);
+        )?)?;
         let room = name(&hello["room"]["name"], 35)?;
         self.ensure_space(&room)?;
         let version = name(hello.get("realversion").unwrap_or(&hello["version"]), 32)?;
@@ -256,6 +275,7 @@ impl Hub {
         let peer = Peer {
             ip,
             tx,
+            wake,
             username,
             version,
             room: room.clone(),
@@ -286,14 +306,22 @@ impl Hub {
 
     fn join(&mut self, id: u64, first: bool) {
         let peer = &self.clients[&id];
-        let event = if first {
+        let announce = first || self.config.opts.isolate_rooms;
+        let event = if announce {
             json!({"joined":true,"version":peer.version,"features":peer.features})
         } else {
             Value::Null
         };
-        self.broadcast(id, false, first, peer.update(event));
-        self.broadcast(id, true, false, peer.ready_event(false, None));
+        let update = peer.update(event);
+        let file_msg = (announce && peer.has_file()).then(|| peer.file_update());
+        let ready_msg = peer.ready_event(false, None);
+        self.broadcast(id, false, first, update);
+        if let Some(msg) = file_msg {
+            self.broadcast(id, true, false, msg);
+        }
+        self.broadcast(id, true, false, ready_msg);
         self.playlist(id);
+        let peer = &self.clients[&id];
         for p in self
             .clients
             .values()
@@ -301,7 +329,8 @@ impl Hub {
         {
             peer.reply(p.controller_event(true));
         }
-        self.send_state(id, !first, !first);
+        // Always force initial state so a joining client cannot overwrite an active room clock.
+        self.send_state(id, true, true);
     }
 
     fn playlist(&self, id: u64) {
@@ -330,9 +359,11 @@ impl Hub {
         }
         let keep = self.config.opts.rooms_db_file.is_some() && !temporary(room);
         let old = self.rooms.get_mut(room).unwrap();
-        if old.permanent || (keep && (!old.playlist.is_empty() || old.dirty)) {
+        if old.permanent || (keep && (!old.playlist.is_empty() || old.persisted || old.dirty)) {
             old.clock.set(old.clock.position(), true, None);
-            old.dirty = true;
+            if keep && (!old.playlist.is_empty() || old.persisted) {
+                old.dirty = true;
+            }
         } else {
             self.rooms.remove(room);
         }
@@ -453,8 +484,11 @@ impl Hub {
         if self.config.opts.disable_chat {
             return;
         }
+        let text = clean_text(text, self.config.opts.max_chat_message_length.into());
+        if text.is_empty() {
+            return;
+        }
         let peer = &self.clients[&id];
-        let text = limited(text, self.config.opts.max_chat_message_length.into());
         let msg = encode(&json!({"Chat":{"message":text,"username":peer.username}}));
         for other in self
             .clients
@@ -518,12 +552,18 @@ impl Hub {
         if !self.gate.may_authenticate(p.ip) {
             return Err("YS023 Try again later");
         }
-        let room = value["room"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .unwrap_or(&p.room);
+        let room = match &value["room"] {
+            Value::Null => Some(p.room.as_str()),
+            Value::String(s) => {
+                let s = s.trim();
+                (!s.is_empty()).then_some(s)
+            }
+            _ => None,
+        };
         let password = value["password"].as_str().unwrap_or_default();
-        if valid_controller_password(password) {
+        if let Some(room) = room
+            && valid_controller_password(password)
+        {
             if let Some((base, code)) = managed(room) {
                 let expected = room_code(base, &self.config.salt, password);
                 if room == p.room && bool::from(code.as_bytes().ct_eq(expected.as_bytes())) {
@@ -532,7 +572,7 @@ impl Hub {
                     self.broadcast(id, false, false, message);
                     return Ok(());
                 }
-            } else if !room.chars().any(char::is_control) {
+            } else if !room.starts_with('+') && !room.chars().any(char::is_control) {
                 let base = limited(room, 21);
                 let name = format!("+{base}:{}", room_code(&base, &self.config.salt, password));
                 p.reply(json!({"Set":{"newControlledRoom":{"password":password,"roomName":name}}}));
@@ -573,24 +613,43 @@ impl Hub {
             }
             "file" => {
                 let mut file = json!({});
-                if let Some(name) = v["name"].as_str() {
-                    let size = match &v["size"] {
-                        Value::Number(n) => Value::Number(n.clone()),
-                        Value::String(s) => json!(limited(s, 64)),
-                        _ => json!(0),
-                    };
-                    file = json!({"name":limited(name,250),"size":size,"duration":v["duration"].as_f64().unwrap_or_default()});
-                    let youtube = &v["yucha_youtube"];
-                    if let Some(title) = youtube["title"].as_str() {
-                        let height = youtube["height"]
-                            .as_u64()
-                            .filter(|n| *n <= 16_384)
+                if let Some(raw) = v["name"].as_str() {
+                    let cleaned = clean_text(raw.trim(), 250);
+                    if !cleaned.is_empty() {
+                        let size = match &v["size"] {
+                            Value::Number(n) => n
+                                .as_u64()
+                                .map(|u| json!(u))
+                                .or_else(|| {
+                                    n.as_f64()
+                                        .filter(|f| f.is_finite() && *f >= 0.0)
+                                        .map(|f| json!(f))
+                                })
+                                .unwrap_or_else(|| json!(0)),
+                            Value::String(s) => json!(clean_text(s, 64)),
+                            _ => json!(0),
+                        };
+                        let duration = v["duration"]
+                            .as_f64()
+                            .filter(|d| d.is_finite() && *d >= 0.0)
                             .unwrap_or_default();
-                        file["yucha_youtube"] = json!({"title":limited(title,400),"height":height});
+                        file = json!({"name":cleaned,"size":size,"duration":duration});
+                        let youtube = &v["yucha_youtube"];
+                        if let Some(title) = youtube["title"].as_str() {
+                            let height = youtube["height"]
+                                .as_u64()
+                                .filter(|n| *n <= 16_384)
+                                .unwrap_or_default();
+                            file["yucha_youtube"] =
+                                json!({"title":clean_text(title,400),"height":height});
+                        }
                     }
                 }
                 peer.file = file;
-                let update = peer.update(Value::Null);
+                if !peer.has_file() {
+                    peer.sync.sample = None;
+                }
+                let update = peer.file_update();
                 self.broadcast(id, false, false, update);
             }
             "controllerAuth" => self.authorize(id, v)?,
@@ -670,19 +729,17 @@ impl Hub {
         for p in self
             .clients
             .values()
-            .filter(|p| p.controls() && p.file.get("name").is_some())
+            .filter(|p| p.controls() && p.has_file())
         {
             let clock = &self.rooms[&p.room].clock;
+            if clock.paused {
+                continue;
+            }
             if let Some((pos, at)) = p.sync.sample
                 && at >= clock.since
                 && at.elapsed() < Duration::from_secs(3)
             {
-                let position = pos
-                    + if clock.paused {
-                        0.0
-                    } else {
-                        at.elapsed().as_secs_f64()
-                    };
+                let position = pos + at.elapsed().as_secs_f64();
                 let sample = slowest.entry(&p.room).or_insert((position, &p.username));
                 if sample.0 > position {
                     *sample = (position, &p.username);
@@ -714,7 +771,9 @@ impl Hub {
         let mut data = Vec::new();
         if self.config.opts.rooms_db_file.is_some() {
             for (name, r) in &mut self.rooms {
-                if !temporary(name) && (r.dirty || all) {
+                if !temporary(name)
+                    && (r.dirty || (all && !r.playlist.is_empty() && !r.clock.paused))
+                {
                     data.push(Snapshot {
                         name: name.clone(),
                         playlist: r.playlist.join("\n"),
@@ -734,12 +793,15 @@ impl Hub {
             if let Some(room) = self.rooms.get_mut(&snap.name) {
                 if !success {
                     room.dirty = true;
-                } else if !room.permanent
-                    && !room.dirty
-                    && room.playlist.is_empty()
-                    && !self.clients.values().any(|p| p.room == snap.name)
-                {
-                    self.rooms.remove(&snap.name);
+                } else {
+                    room.persisted = !snap.playlist.is_empty();
+                    if !room.permanent
+                        && !room.dirty
+                        && room.playlist.is_empty()
+                        && !self.clients.values().any(|p| p.room == snap.name)
+                    {
+                        self.rooms.remove(&snap.name);
+                    }
                 }
             }
         }

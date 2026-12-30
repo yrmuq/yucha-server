@@ -40,4 +40,4 @@ YS036 | Room data, the permanent room list or statistics storage could not be op
 YS037 | SQLite could not finish writing during shutdown.
 YS038 | Incoming lines or bytes exceeded the input budget, including empty lines.
 YS039 | The supplied credentials belong to another build channel. Use the channel's environment variables and a separate data volume.
-YS040 | A configured password or salt environment variable is empty.
+YS040 | A configured password or salt is empty.

@@ -1,5 +1,8 @@
 <div align="center">
 <h1>Yucha Server</h1>
+
+[![License: GPL-3.0-only](https://img.shields.io/badge/License-GPL--3.0--only-blue.svg)](LICENSE)
+[![Latest stable release](https://img.shields.io/github/v/release/yrmuq/yucha-server)](https://github.com/yrmuq/yucha-server/releases/latest)
 </div>
 
 ---

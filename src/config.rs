@@ -107,18 +107,17 @@ impl Config {
             Err(env::VarError::NotPresent) => Ok(None),
             Err(_) => Err(io::Error::other("YS002 Invalid secret encoding")),
         };
-        let password = opts
-            .password
-            .take()
-            .or(secret("PASSWORD")?)
-            .filter(|v| !v.is_empty())
-            .map(|v| hex(&Md5::digest(v.as_bytes())));
-        let salt = match opts
-            .salt
-            .take()
-            .or(secret("SALT")?)
-            .filter(|v| !v.is_empty())
-        {
+        let password = match opts.password.take() {
+            Some(v) if v.is_empty() => return Err(io::Error::other("YS040 Empty server secret")),
+            Some(v) => Some(v),
+            None => secret("PASSWORD")?,
+        }
+        .map(|v| hex(&Md5::digest(v.as_bytes())));
+        let salt = match match opts.salt.take() {
+            Some(v) if v.is_empty() => return Err(io::Error::other("YS040 Empty server secret")),
+            Some(v) => Some(v),
+            None => secret("SALT")?,
+        } {
             Some(s) => s,
             None => {
                 let mut bytes = [0; 32];
@@ -176,4 +175,32 @@ pub fn valid_controller_password(password: &str) -> bool {
             2 | 6 => c == b'-',
             _ => c.is_ascii_digit(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cli_secrets_are_rejected() {
+        let opts = Options::try_parse_from(["yucha-server", "--password", ""]).unwrap();
+        let err = Config::load(opts).err().unwrap();
+        assert!(err.to_string().contains("YS040"), "{err}");
+
+        let opts = Options::try_parse_from(["yucha-server", "--salt", ""]).unwrap();
+        let err = Config::load(opts).err().unwrap();
+        assert!(err.to_string().contains("YS040"), "{err}");
+    }
+
+    #[test]
+    fn controller_password_and_managed_names_validate() {
+        assert!(valid_controller_password("AB-123-456"));
+        assert!(!valid_controller_password("ab-123-456"));
+        assert!(!valid_controller_password("AB-123-4567"));
+        assert_eq!(
+            managed("+Movie:ABCDEF123456"),
+            Some(("Movie", "ABCDEF123456"))
+        );
+        assert_eq!(managed("+Movie:short"), None);
+    }
 }

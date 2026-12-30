@@ -60,10 +60,12 @@ class Client:
                     return msg
         raise AssertionError((command, key))
 
-    def hello(self, user="Mira", room="Movie", password=PASSWORD, version="1.7.6", nudge=False):
+    def hello(self, user="Mira", room="Movie", password=PASSWORD, version="1.7.6",
+              nudge=False, share=True):
         self.send(Hello={"version": "1.2.255", "realversion": version, "username": user,
                          "room": {"name": room}, "password": hashlib.md5(password.encode()).hexdigest(),
-                         "features": {"uiMode": "GUI", "chat": True, "yuchaNudge": nudge}})
+                         "features": {"uiMode": "GUI", "chat": True, "yuchaNudge": nudge,
+                                      "yuchaShare": share}})
 
     def state(self, position, paused, seek=True, ack=0):
         self.send(State={"playstate": {"position": position, "paused": paused, "doSeek": seek},
@@ -121,9 +123,11 @@ class Compatibility(unittest.TestCase):
         a.hello()
         self.assertEqual(a.wait("Hello")["realversion"], "1.7.6")
         self.assertEqual(a.wait("Set", "playlistChange")["files"], [])
+        a.forced()
         b.hello(user="mira", version="1.6.9")
         self.assertEqual(b.wait("Hello")["username"], "mira_")
         self.assertEqual(b.wait("Set", "playlistChange")["files"], [])
+        b.forced()
         file = {"name": "Чай.mkv", "size": "A1B2C3D4E5F6", "duration": 32.25,
                 "yucha_youtube": {"title": "Маяк", "height": 720}}
         a.send(Set={"file": file})
@@ -157,6 +161,7 @@ class Compatibility(unittest.TestCase):
         auth = {"room": "Party", "password": "BB-234-567"}
         a.hello()
         a.wait("Hello")
+        a.forced()
         a.send(Set={"controllerAuth": auth})
         room = a.wait("Set", "newControlledRoom")["roomName"]
         self.assertRegex(room, r"^\+Party:[A-F0-9]{12}$")
@@ -167,6 +172,7 @@ class Compatibility(unittest.TestCase):
         self.assertTrue(a.wait("Set", "controllerAuth")["success"])
         b.hello("Una", "+Other:123456789012")
         b.wait("Hello")
+        b.forced()
         b.send(List=None)
         self.assertEqual(list(b.wait("List")), ["+Other:123456789012"])
         b.send(Set={"controllerAuth": auth})
@@ -209,7 +215,7 @@ class Compatibility(unittest.TestCase):
         with server("--rooms-db-file", path) as port:
             a = self.peer(port)
             a.hello()
-            a.wait("State")
+            a.forced()
             a.send(Set={"playlistChange": {"files": ["a.mkv"]}, "playlistIndex": {"index": 0}})
             a.state(53, True)
             a.forced()
@@ -224,11 +230,148 @@ class Compatibility(unittest.TestCase):
             b.hello()
             self.assertEqual(b.wait("Set", "playlistChange")["files"], ["a.mkv"])
             self.assertEqual(b.wait("Set", "playlistIndex")["index"], 0)
-            self.assertEqual(b.wait("State")["playstate"]["position"], 53)
+            self.assertEqual(b.forced()["position"], 53)
             b.send(Set={"playlistChange": {"files": []}})
             b.wait("Set", "playlistChange")
         with contextlib.closing(sqlite3.connect(path)) as db:
             self.assertEqual(db.execute("SELECT name FROM persistent_rooms").fetchall(), [])
+
+    def test_join_cannot_clobber_active_room(self):
+        with server() as port:
+            a = self.peer(port)
+            a.hello("Alice")
+            a.forced()
+            a.send(Set={"file": {"name": "movie.mp4", "size": 100, "duration": 600}})
+            a.state(120.0, True)
+            a.forced()
+            b = self.peer(port)
+            b.hello("Bob")
+            first = b.wait("State")
+            self.assertIn("server", first.get("ignoringOnTheFly", {}))
+            # A stale report before acknowledging the join state must be ignored.
+            b.state(0.0, False, seek=False, ack=0)
+            b.send(State={"ignoringOnTheFly": {"server": first["ignoringOnTheFly"]["server"]}})
+            state = a.wait("State")["playstate"]
+            self.assertTrue(state["paused"])
+            self.assertAlmostEqual(state["position"], 120.0, delta=0.5)
+
+    def test_yucha_share_empty_file_and_paused_tick(self):
+        with server() as port:
+            a, b = self.peer(port), self.peer(port)
+            a.hello("Alice", share=True)
+            a.forced()
+            b.hello("Bob", share=False)
+            b.forced()
+            b.send(List=None)
+            users = b.wait("List")["Movie"]
+            self.assertTrue(users["Alice"]["features"]["yuchaShare"])
+            self.assertFalse(users["Bob"]["features"]["yuchaShare"])
+            a.send(Set={"file": {"name": "movie.mp4", "size": 100, "duration": 600}})
+            a.state(200.0, True)
+            a.forced()
+            b.forced()
+            # Closing a video in Yucha sends an empty name and must clear the file to {}.
+            b.send(Set={"file": {"name": "", "size": 0, "duration": 0}})
+            cleared = a.wait("Set", "user", lambda u: "file" in u.get("Bob", {}))
+            self.assertEqual(cleared["Bob"]["file"], {})
+            time.sleep(1.1)
+            b.state(5.0, True, seek=False)
+            a.state(200.0, True, seek=False)
+            state = a.wait("State")["playstate"]
+            self.assertTrue(state["paused"])
+            self.assertAlmostEqual(state["position"], 200.0, delta=0.5)
+
+    def test_isolate_rooms_preserves_features_on_switch(self):
+        with server("--isolate-rooms") as port:
+            a, b = self.peer(port), self.peer(port)
+            a.hello("Alice", room="R1", nudge=True, share=True)
+            a.forced()
+            b.hello("Bob", room="R2", nudge=True, share=True)
+            b.forced()
+            a.send(Set={"file": {"name": "film.mkv", "size": 50, "duration": 300}})
+            a.wait("Set", "user", lambda u: "file" in u.get("Alice", {}))
+            a.send(Set={"room": {"name": "R2"}})
+            a.forced()
+            joined = b.wait("Set", "user", lambda u: "event" in u.get("Alice", {}))
+            self.assertTrue(joined["Alice"]["event"]["features"]["yuchaNudge"])
+            self.assertTrue(joined["Alice"]["event"]["features"]["yuchaShare"])
+            media = b.wait("Set", "user", lambda u: "file" in u.get("Alice", {}))
+            self.assertEqual(media["Alice"]["file"]["name"], "film.mkv")
+
+    def test_validation_sanitization_and_username_limit(self):
+        with server() as port:
+            a, b = self.peer(port), self.peer(port)
+            a.hello("Alice")
+            a.forced()
+            b.hello("Bob")
+            b.forced()
+            a.send(Set={"file": {"name": "bad\x1b[31m\nclip.mp4", "size": -42, "duration": -99.5,
+                                 "yucha_youtube": {"title": "hi\x00\x1bthere", "height": 720}}})
+            ev = b.wait("Set", "user", lambda u: "file" in u.get("Alice", {}))["Alice"]["file"]
+            self.assertEqual(ev["name"], "bad[31mclip.mp4")
+            self.assertEqual(ev["size"], 0)
+            self.assertEqual(ev["duration"], 0.0)
+            self.assertEqual(ev["yucha_youtube"]["title"], "hithere")
+            a.send(Chat="")
+            a.send(Chat="\x00\r\n")
+            a.send(Chat="ok\x1b\nmsg")
+            self.assertEqual(b.wait("Chat")["message"], "okmsg")
+            for bad_room in ["   ", "+prefixed"]:
+                a.send(Set={"controllerAuth": {"room": bad_room, "password": "AA-111-222"}})
+                self.assertFalse(a.wait("Set", "controllerAuth")["success"])
+            # Empty entries in shared playlists must be rejected instead of corrupting storage.
+            a.send(Set={"playlistChange": {"files": ["a.mp4", ""]}})
+            self.assertEqual(a.wait("Set", "playlistChange")["files"], [])
+        with server("--max-username-length", "1") as port:
+            names = []
+            for _ in range(10):
+                c = self.peer(port)
+                c.hello("a")
+                names.append(c.wait("Hello")["username"])
+            self.assertTrue(all(len(n) == 1 for n in names))
+            extra = self.peer(port)
+            extra.hello("a")
+            self.assertIn("YS020", extra.wait("Error")["message"])
+
+    def test_syncplay_db_compat_permanent_rooms_and_motd(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        db_path = str(Path(directory) / "syncplay.sqlite")
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            db.execute("CREATE TABLE persistent_rooms (name TEXT PRIMARY KEY, playlist TEXT, "
+                       "playlistIndex INTEGER, position REAL, lastSavedUpdate INTEGER)")
+            db.execute("INSERT INTO persistent_rooms VALUES ('Legacy', 'a.mp4', 0, NULL, 1700000000)")
+            db.commit()
+        perm_bad = Path(directory) / "bad.txt"
+        perm_bad.write_text("Bad\tRoom\n")
+        version = subprocess.check_output([BINARY, "--version"], text=True)
+        prefix = "YUCHA_DEV_" if "-dev." in version else "YUCHA_"
+        rejected = subprocess.run([BINARY, "--port", "0", "--ipv4-only", "--interface-ipv4", "127.0.0.1",
+                                   "--permanent-rooms-file", str(perm_bad)],
+                                  capture_output=True, timeout=5, text=True,
+                                  env={prefix + "PASSWORD": PASSWORD, prefix + "SALT": SALT})
+        self.assertIn("YS036", rejected.stderr)
+
+        perm_ok = Path(directory) / "perm.txt"
+        perm_ok.write_text("Lobby\n")
+        motd_file = Path(directory) / "motd.txt"
+        motd_file.write_text("Welcome $username to $room ($version)")
+        stats_db = str(Path(directory) / "stats.sqlite")
+        with server("--rooms-db-file", db_path, "--permanent-rooms-file", str(perm_ok),
+                    "--motd-file", str(motd_file), "--stats-db-file", stats_db) as port:
+            a = self.peer(port)
+            a.hello("Mira", "Legacy")
+            hello = a.wait("Hello")
+            self.assertEqual(hello["motd"], "Welcome Mira to Legacy (1.7.6)")
+            self.assertEqual(a.wait("Set", "playlistChange")["files"], ["a.mp4"])
+            self.assertEqual(a.forced()["position"], 0.0)
+            a.send(List=None)
+            self.assertIn("Lobby", a.wait("List"))
+            # Leave an active playing room right as the server shuts down; graceful close must persist it.
+            a.state(42.5, False)
+            a.forced()
+        with contextlib.closing(sqlite3.connect(db_path)) as db:
+            pos = db.execute("SELECT position FROM persistent_rooms WHERE name='Legacy'").fetchone()[0]
+            self.assertGreaterEqual(pos, 42.5)
 
 
 if __name__ == "__main__":

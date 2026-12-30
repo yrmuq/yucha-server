@@ -38,6 +38,8 @@ RUN --mount=type=bind,source=packaging/ubuntu.txt,target=/tmp/ubuntu.txt \
     && install -d -o 10001 -g 10001 -m 0700 /data
 COPY --from=build --chmod=0555 /build/target/release/yucha-server /usr/local/bin/yucha-server
 COPY LICENSE /usr/share/doc/yucha-server/LICENSE
+LABEL org.opencontainers.image.title="yucha-server" \
+      org.opencontainers.image.description="Playback synchronization server for Yucha and Syncplay"
 WORKDIR /data
 USER 10001:10001
 EXPOSE 8999/tcp
