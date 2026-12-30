@@ -13,6 +13,8 @@ import time
 import unittest
 
 BINARY = sys.argv.pop(1)
+if not BINARY.isdigit():
+    BINARY = str(Path(BINARY).resolve())
 PASSWORD = "local test only"
 SALT = "private integration fixture"
 
