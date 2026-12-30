@@ -8,7 +8,7 @@
 ---
 
 > [!NOTE]
-> Yucha Server is in active development. The first stable image has not been published.
+> Yucha Server is in active development.
 
 ---
 
@@ -60,16 +60,16 @@ Each room holds up to 32 clients. The server supports up to 256 rooms. A user li
 
 Architecture | Status
 --- | ---
-Linux amd64 | ❌ Awaiting first stable release
-Linux arm64 | ❌ Awaiting first stable release
+Linux amd64 | ✅
+Linux arm64 | ✅
 
 ### Release Scheme
 
-Manual releases follow semantic versioning. The Friday update job checks compatible dependency and Ubuntu package updates after the first stable release. See the [latest release](https://github.com/yrmuq/yucha-server/releases/latest) and [all releases](https://github.com/yrmuq/yucha-server/releases).
+Manual releases follow semantic versioning. The Friday update job checks compatible dependency and Ubuntu package updates. See the [latest release](https://github.com/yrmuq/yucha-server/releases/latest) and [all releases](https://github.com/yrmuq/yucha-server/releases).
 
 ### Docker / Self-Hosting
 
-After the first stable release, save [docker-compose.yml](docker-compose.yml) and copy [.env.example](.env.example) to `.env` in the same directory. Replace the password and salt placeholders with separate random values. Restrict access to `.env` and include it in your secure backups.
+Save [docker-compose.yml](docker-compose.yml) and copy [.env.example](.env.example) to `.env` in the same directory. Replace the password and salt placeholders with separate random values. Restrict access to `.env` and include it in your secure backups.
 
 The Compose file uses `image: ghcr.io/yrmuq/yucha-server:${APP_TAG:-latest}`. It publishes TCP port `8999` and starts in plaintext mode. For public access follow the [TLS deployment instructions](docs/security.md) before starting the service. On a private trusted network run the following commands.
 
