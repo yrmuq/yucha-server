@@ -1,0 +1,17 @@
+services:
+  yucha-server:
+    image: ghcr.io/yrmuq/yucha-server:${APP_TAG:-latest}
+    restart: unless-stopped
+    ports:
+      - "8999:8999/tcp"
+    environment:
+      YUCHA_PASSWORD: ${YUCHA_PASSWORD:?Choose a server password}
+      YUCHA_SALT: ${YUCHA_SALT:?Set a private persistent salt}
+    command: ["--rooms-db-file", "/data/rooms.sqlite"]
+    volumes:
+      - yucha-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  yucha-data: {}

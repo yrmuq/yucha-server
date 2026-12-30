@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!VERSION
+!LICENSE
+!packaging/ubuntu.txt
+!src/*.rs
+!tests/protocol.py
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+.env
