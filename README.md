@@ -29,24 +29,30 @@ Yucha Server coordinates playback across Yucha and [Syncplay](https://syncplay.p
 
 Input | Action
 --- | ---
-`YUCHA_PASSWORD` | Require a server password. Without a password the standalone server allows open access.
-`YUCHA_SALT` | Set a private salt for managed rooms. Keep it unchanged when updating.
-`--port` | Listen on TCP port `8999` by default.
-`--ipv4-only`, `--ipv6-only` | Restrict listening to one address family.
-`--interface-ipv4`, `--interface-ipv6` | Bind to a particular address.
-`--tls DIR` | Load `cert.pem`, `privkey.pem` and an optional `chain.pem` from the directory. The server checks for changes every 30 seconds.
-`--require-tls` | Reject plaintext sessions. Requires `--tls`.
-`--isolate-rooms` | Limit user lists and presence updates to the current room.
-`--disable-chat`, `--disable-ready` | Disable chat or readiness.
-`--max-chat-message-length` | Limit chat messages to 150 characters by default.
-`--max-username-length` | Limit the requested username to 16 characters by default.
-`--max-connections`, `--max-per-ip` | Allow up to 128 simultaneous connections and 16 per IPv4 address or IPv6 /64 by default.
-`--rooms-db-file PATH` | Persist playlists, current entries and positions in SQLite. Rooms ending in `-temp` stay in memory.
-`--permanent-rooms-file PATH` | Keep one room per line available even when empty.
-`--stats-db-file PATH` | Record connected client versions in SQLite once an hour.
-`--motd-file PATH` | Load a UTF-8 welcome template with `$username`, `$room`, `$userIp` and `$version`.
+`YUCHA_PASSWORD`, `--password` | Require a server password. Without a password the standalone server allows open access.
+`YUCHA_SALT`, `--salt` | Set a private salt for managed rooms. Keep it unchanged when updating.
+`YUCHA_MOTD`, `--motd` | Set an inline UTF-8 welcome template with `$username`, `$room`, `$userIp` and `$version`.
+`YUCHA_MOTD_FILE`, `--motd-file PATH` | Load a UTF-8 welcome template from a file.
+`YUCHA_ISOLATE_ROOMS`, `--isolate-rooms` | Limit user lists and presence updates to the current room.
+`YUCHA_PERSISTENT` | Persist playlists, current entries and positions to `rooms.sqlite` in `/data`. Rooms ending in `-temp` stay in memory.
+`YUCHA_ROOMS_DB_FILE`, `--rooms-db-file PATH` | Persist rooms to a custom SQLite path (overrides `YUCHA_PERSISTENT`).
+`YUCHA_STATS` | Record connected client versions once an hour to `stats.sqlite` in `/data`.
+`YUCHA_STATS_DB_FILE`, `--stats-db-file PATH` | Record client version statistics to a custom SQLite path (overrides `YUCHA_STATS`).
+`YUCHA_PERMANENT_ROOMS_FILE`, `--permanent-rooms-file PATH` | Keep one room per line available even when empty.
+`YUCHA_TLS`, `--tls DIR` | Enable STARTTLS (`on` uses `/tls`, `off` disables, or set a custom directory with `cert.pem`, `privkey.pem` and optional `chain.pem`). Checks for changes every 30 seconds.
+`YUCHA_REQUIRE_TLS`, `--require-tls` | Reject plaintext sessions. Requires TLS to be enabled.
+`YUCHA_DISABLE_CHAT`, `--disable-chat` | Disable room chat.
+`YUCHA_DISABLE_READY`, `--disable-ready` | Disable readiness indicators.
+`YUCHA_PORT`, `--port` | Listen on TCP port `8999` by default.
+`YUCHA_IPV4_ONLY`, `YUCHA_IPV6_ONLY`, `--ipv4-only`, `--ipv6-only` | Restrict listening to one address family.
+`YUCHA_INTERFACE_IPV4`, `YUCHA_INTERFACE_IPV6`, `--interface-ipv4`, `--interface-ipv6` | Bind to a particular address.
+`YUCHA_MAX_CHAT_MESSAGE_LENGTH`, `--max-chat-message-length` | Limit chat messages to 150 characters by default.
+`YUCHA_MAX_USERNAME_LENGTH`, `--max-username-length` | Limit the requested username to 16 characters by default.
+`YUCHA_MAX_CONNECTIONS`, `YUCHA_MAX_PER_IP`, `--max-connections`, `--max-per-ip` | Allow up to 128 simultaneous connections and 16 per IPv4 address or IPv6 /64 by default.
 
-Protect the password and salt as separate secrets. A temporary salt changes when the server restarts. Use `--tls` and `--require-tls` on untrusted networks. Older clients without STARTTLS support require a trusted network.
+Boolean environment variables accept `on`/`off`, `true`/`false`, `1`/`0` or `yes`/`no` (case-insensitive). Command-line flags override environment variables. Development builds use the `YUCHA_DEV_` prefix instead of `YUCHA_`.
+
+Protect the password and salt as separate secrets. A temporary salt changes when the server restarts. Use TLS and `YUCHA_REQUIRE_TLS=on` (`--require-tls`) on untrusted networks. Older clients without STARTTLS support require a trusted network.
 
 Each room holds up to 32 clients. The server supports up to 256 rooms. A user list prioritizes the current room and may omit entries when it reaches the protocol's 16 KiB line limit. See [server errors](docs/errors.md) for diagnostic codes.
 

@@ -1,6 +1,8 @@
 services:
   yucha-server:
-    command: ["--rooms-db-file", "/data/rooms.sqlite", "--tls", "/tls", "--require-tls"]
+    environment:
+      YUCHA_TLS: "on"
+      YUCHA_REQUIRE_TLS: "on"
     volumes:
       - type: bind
         source: ./tls

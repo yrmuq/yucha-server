@@ -39,5 +39,6 @@ YS035 | An unsupported command arrived after login.
 YS036 | Room data, the permanent room list or statistics storage could not be opened or validated.
 YS037 | SQLite could not finish writing during shutdown.
 YS038 | Incoming lines or bytes exceeded the input budget, including empty lines.
-YS039 | The supplied credentials belong to another build channel. Use the channel's environment variables and a separate data volume.
+YS039 | The supplied environment variables belong to another build channel. Use the channel's environment variables and a separate data volume.
 YS040 | A configured password or salt is empty.
+YS041 | A server configuration environment variable has an invalid or conflicting value.

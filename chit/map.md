@@ -1,7 +1,7 @@
 # Server map
 
 - `src/main.rs` accepts Tokio TCP connections, negotiates TLS with rustls, frames commands and schedules storage jobs.
-- `src/config.rs` parses CLI options and implements Syncplay-compatible password and managed room verification.
+- `src/config.rs` parses CLI options and channel-scoped `YUCHA_*` environment variables, and implements Syncplay-compatible password and managed room verification.
 - `src/limits.rs` tracks connection and authentication limits by network and provides token buckets.
 - `src/hub.rs` owns room membership, messaging, rate-limited private nudges, readiness, controller permissions and shared playlists.
 - `src/playback.rs` maintains playback clocks, latency measurements and message acknowledgements.

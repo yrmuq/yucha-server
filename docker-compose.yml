@@ -7,7 +7,7 @@ services:
     environment:
       YUCHA_PASSWORD: ${YUCHA_PASSWORD:?Choose a server password}
       YUCHA_SALT: ${YUCHA_SALT:?Set a private persistent salt}
-    command: ["--rooms-db-file", "/data/rooms.sqlite"]
+      YUCHA_PERSISTENT: "on"
     volumes:
       - yucha-data:/data
     read_only: true
