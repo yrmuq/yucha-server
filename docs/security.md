@@ -25,4 +25,4 @@ Filter unused ports at the host firewall and ask your hosting provider for upstr
 
 ## Channel isolation
 
-Stable builds read `YUCHA_PASSWORD` and `YUCHA_SALT`. Development builds read `YUCHA_DEV_PASSWORD` and `YUCHA_DEV_SALT`. Supplying credentials for another channel stops startup with `YS039`. Give development containers their own data volume and host port. Keep the stable Compose configuration on stable tags.
+Stable builds read `YUCHA_*` environment variables (`YUCHA_PASSWORD`, `YUCHA_SALT`, etc.). Development builds read `YUCHA_DEV_*`. Supplying variables for another channel stops startup with `YS039`. Give development containers their own data volume and host port. Keep the stable Compose configuration on stable tags.

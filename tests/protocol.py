@@ -18,12 +18,15 @@ SALT = "private integration fixture"
 
 
 @contextlib.contextmanager
-def server(*args):
+def server(*args, extra_env=None, cwd=None):
     version = subprocess.check_output([BINARY, "--version"], text=True)
     prefix = "YUCHA_DEV_" if "-dev." in version else "YUCHA_"
     secrets = {prefix + "PASSWORD": PASSWORD, prefix + "SALT": SALT}
+    if extra_env:
+        for k, v in extra_env.items():
+            secrets[prefix + k] = v
     with subprocess.Popen([BINARY, "--port", "0", "--ipv4-only", "--interface-ipv4",
-                           "127.0.0.1", *args], env=secrets,
+                           "127.0.0.1", *args], env=secrets, cwd=cwd,
                           stdout=subprocess.PIPE, text=True) as process:
         try:
             address = process.stdout.readline().strip().rsplit(":", 1)
@@ -372,6 +375,34 @@ class Compatibility(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(db_path)) as db:
             pos = db.execute("SELECT position FROM persistent_rooms WHERE name='Legacy'").fetchone()[0]
             self.assertGreaterEqual(pos, 42.5)
+
+    def test_env_configuration(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        env = {
+            "MOTD": "Привет $username в $room!",
+            "ISOLATE_ROOMS": "ON",
+            "PERSISTENT": "on",
+            "STATS": "on",
+            "TLS": "OFF",
+        }
+        with server(extra_env=env, cwd=directory) as port:
+            a, b = self.peer(port), self.peer(port)
+            a.hello("Alice", "RoomA")
+            hello = a.wait("Hello")
+            self.assertEqual(hello["motd"], "Привет Alice в RoomA!")
+            self.assertTrue(hello["features"]["isolateRooms"])
+            self.assertTrue(hello["features"]["persistentRooms"])
+            a.forced()
+            b.hello("Bob", "RoomB")
+            b.forced()
+            a.send(List=None)
+            self.assertEqual(list(a.wait("List")), ["RoomA"])
+            a.send(Set={"playlistChange": {"files": ["clip.mp4"]}})
+            a.wait("Set", "playlistChange")
+        self.assertTrue((Path(directory) / "rooms.sqlite").is_file())
+        self.assertTrue((Path(directory) / "stats.sqlite").is_file())
+        with contextlib.closing(sqlite3.connect(str(Path(directory) / "rooms.sqlite"))) as db:
+            self.assertEqual(db.execute("SELECT name FROM persistent_rooms").fetchall(), [("RoomA",)])
 
 
 if __name__ == "__main__":

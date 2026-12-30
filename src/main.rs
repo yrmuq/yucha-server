@@ -5,7 +5,7 @@ mod playback;
 mod storage;
 
 use clap::Parser;
-use config::{Config, Options};
+use config::{Cli, Config};
 use hub::{Hub, Packet, encode};
 use serde_json::{Value, json};
 use socket2::{Domain, Socket, Type};
@@ -372,7 +372,7 @@ fn family_unavailable(err: &io::Error) -> bool {
 }
 
 async fn run() -> ServerResult<()> {
-    let config = Config::load(Options::parse())?;
+    let config = Config::load(Cli::parse())?;
     let o = &config.opts;
     let initial_tls = o.tls.as_deref().map(cert_modified);
     let tls = Arc::new(Mutex::new(
